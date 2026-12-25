@@ -21,6 +21,8 @@ class StorageService {
   static const _keySearchHistory = 'libretv_search_history_v1';
   static const _keyPlaybackSettings = 'libretv_playback_settings_v1';
   static const _keyLocalIptvPrefix = 'libretv_local_iptv_content_';
+  static const _keyWorkSkips = 'libretv_work_skips_v1';
+  static const _keyRecentLive = 'live_recent_v1';
 
   final SharedPreferences _prefs;
   LibraryDatabase? _db;
@@ -53,6 +55,36 @@ class StorageService {
       (_prefs.getStringList('live_stars_v1') ?? []).toSet();
   Future<bool> saveStarredChannels(Set<String> keys) =>
       _prefs.setStringList('live_stars_v1', keys.toList());
+
+  List<String> get recentChannels =>
+      List<String>.unmodifiable(_prefs.getStringList(_keyRecentLive) ?? const []);
+  Future<bool> saveRecentChannels(List<String> keys) =>
+      _prefs.setStringList(_keyRecentLive, keys.take(16).toList());
+
+  Map<String, WorkSkipConfig> loadWorkSkips() {
+    final raw = _prefs.getString(_keyWorkSkips);
+    if (raw == null || raw.isEmpty) return {};
+    try {
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      return {
+        for (final entry in map.entries)
+          if (entry.value is Map<String, dynamic>)
+            entry.key: WorkSkipConfig.fromJson(
+              entry.value as Map<String, dynamic>,
+            ),
+      };
+    } catch (_) {
+      return {};
+    }
+  }
+
+  Future<void> saveWorkSkips(Map<String, WorkSkipConfig> skips) async {
+    final cleaned = {
+      for (final e in skips.entries)
+        if (!e.value.isEmpty) e.key: e.value.toJson(),
+    };
+    await _prefs.setString(_keyWorkSkips, jsonEncode(cleaned));
+  }
 
   String get liveMode => _prefs.getString('live_mode') ?? 'balanced';
   Future<bool> saveLiveMode(String mode) => _prefs.setString('live_mode', mode);
@@ -303,5 +335,19 @@ class StorageService {
     return const JsonEncoder.withIndent(
       '  ',
     ).convert(sources.map((e) => e.toJson()).toList());
+  }
+
+  Map<String, String> exportAllLocalIptvContents(List<IptvSubscription> subs) {
+    final out = <String, String>{};
+    for (final s in subs) {
+      if (s.url.toLowerCase().startsWith('local://')) {
+        final id = s.url.substring('local://'.length);
+        final content = loadLocalIptvContent(id);
+        if (content != null && content.isNotEmpty) {
+          out[id] = content;
+        }
+      }
+    }
+    return out;
   }
 }

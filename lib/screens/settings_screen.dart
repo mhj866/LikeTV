@@ -10,6 +10,7 @@ import '../models/iptv_channel.dart';
 import '../models/video_source.dart';
 import '../services/app_controller.dart';
 import '../services/cms_service.dart';
+import '../theme/app_theme.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({
@@ -27,6 +28,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final Map<String, SourcePingResult> _pingResults = {};
   final Set<String> _pingingIds = {};
   bool _isPickingFile = false;
+  bool _isBatchPinging = false;
+  int _batchPingDone = 0;
+  int _batchPingTotal = 0;
 
   Future<XFile?> _pickLocalFile({
     required String title,
@@ -84,6 +88,166 @@ if (\$dlg.ShowDialog(\$owner) -eq [System.Windows.Forms.DialogResult]::OK) {
       _pingingIds.remove(source.id);
       _pingResults[source.id] = result;
     });
+  }
+
+  Future<void> _batchTestAllSources() async {
+    if (_isBatchPinging) return;
+    final list = List<VideoSource>.from(widget.controller.sources);
+    if (list.isEmpty) return;
+    setState(() {
+      _isBatchPinging = true;
+      _batchPingDone = 0;
+      _batchPingTotal = list.length;
+      _pingingIds.addAll(list.map((s) => s.id));
+    });
+
+    const batchSize = 5;
+    for (var start = 0; start < list.length; start += batchSize) {
+      if (!mounted) return;
+      final end = (start + batchSize).clamp(0, list.length);
+      final slice = list.sublist(start, end);
+      await Future.wait(
+        slice.map((src) async {
+          final res = await widget.controller.cms.pingSource(src);
+          if (!mounted) return;
+          setState(() {
+            _pingingIds.remove(src.id);
+            _pingResults[src.id] = res;
+            _batchPingDone++;
+          });
+        }),
+      );
+    }
+
+    if (!mounted) return;
+    setState(() => _isBatchPinging = false);
+    final okCount =
+        list.where((s) => _pingResults[s.id]?.ok == true).length;
+    final failCount = list.length - okCount;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('全源体检完成：$okCount 个连通，$failCount 个未响应'),
+      ),
+    );
+  }
+
+  Future<void> _sortSourcesByLatency() async {
+    final current = List<VideoSource>.from(widget.controller.sources);
+    current.sort((a, b) {
+      final pa = _pingResults[a.id];
+      final pb = _pingResults[b.id];
+      final rankA = pa == null ? 1 : (pa.ok ? 0 : 2);
+      final rankB = pb == null ? 1 : (pb.ok ? 0 : 2);
+      if (rankA != rankB) return rankA.compareTo(rankB);
+      if (pa != null && pb != null && pa.ok && pb.ok) {
+        return pa.latencyMs.compareTo(pb.latencyMs);
+      }
+      return 0;
+    });
+    await widget.controller.reorderSources(current);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('已将响应最快的可用源排在最前')),
+      );
+    }
+  }
+
+  Future<void> _disableFailedSources() async {
+    final failedIds =
+        widget.controller.sources
+            .where((s) => s.isEnabled && _pingResults[s.id]?.ok == false)
+            .map((s) => s.id)
+            .toList();
+    final disabled = await widget.controller.disableSources(failedIds);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已自动停用 $disabled 个失效点播源')),
+      );
+    }
+  }
+
+  Future<void> _restoreBackupFromFile() async {
+    try {
+      final file = await _pickLocalFile(
+        title: '选择 LikeTV 全量备份文件',
+        label: 'LikeTV 全量备份文件',
+        extensions: const ['json'],
+      );
+      if (file == null) return;
+      final bytes = await file.readAsBytes();
+      final text =
+          utf8.decode(bytes, allowMalformed: true).replaceFirst('\uFEFF', '').trim();
+      final summary = await widget.controller.importFullBackupJson(text);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '恢复完成：新增 ${summary.sourcesAdded} 源、${summary.iptvAdded} 直播、${summary.favoritesAdded} 收藏、${summary.historyAdded} 历史、${summary.momentsAdded} 瞬间',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('恢复备份失败：$e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _showPasteBackupRestoreDialog() async {
+    final ctrl = TextEditingController();
+    try {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder:
+            (ctx) => AlertDialog(
+              title: const Text('从剪贴板/JSON 恢复全量备份'),
+              content: SizedBox(
+                width: 440,
+                child: TextField(
+                  controller: ctrl,
+                  maxLines: 9,
+                  decoration: const InputDecoration(
+                    hintText: '粘贴由 LikeTV「时光机备份」导出的 JSON 内容...',
+                  ),
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, false),
+                  child: const Text('取消'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.pop(ctx, true),
+                  child: const Text('立即恢复'),
+                ),
+              ],
+            ),
+      );
+      if (ok == true && ctrl.text.trim().isNotEmpty) {
+        final summary = await widget.controller.importFullBackupJson(
+          ctrl.text.trim(),
+        );
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                '恢复成功：新增 ${summary.sourcesAdded} 源、${summary.favoritesAdded} 收藏、${summary.historyAdded} 历史、${summary.momentsAdded} 瞬间',
+              ),
+            ),
+          );
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('解析备份数据失败：$e')),
+        );
+      }
+    } finally {
+      ctrl.dispose();
+    }
   }
 
   Future<void> _showSourceDialog({VideoSource? existing}) async {
@@ -491,8 +655,11 @@ if (\$dlg.ShowDialog(\$owner) -eq [System.Windows.Forms.DialogResult]::OK) {
           body: ListView(
             padding: const EdgeInsets.all(20),
             children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 8,
                 children: [
                   Text(
                     '点播源（${sources.length}）',
@@ -504,6 +671,25 @@ if (\$dlg.ShowDialog(\$owner) -eq [System.Windows.Forms.DialogResult]::OK) {
                     spacing: 6,
                     runSpacing: 6,
                     children: [
+                      if (sources.isNotEmpty)
+                        OutlinedButton.icon(
+                          onPressed: _isBatchPinging ? null : _batchTestAllSources,
+                          icon:
+                              _isBatchPinging
+                                  ? const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                  : const Icon(Icons.speed_rounded, size: 16),
+                          label: Text(
+                            _isBatchPinging
+                                ? '测速 $_batchPingDone/$_batchPingTotal'
+                                : '一键测速',
+                          ),
+                        ),
                       OutlinedButton.icon(
                         onPressed: _importVodFromFile,
                         icon: const Icon(Icons.folder_open, size: 16),
@@ -538,6 +724,77 @@ if (\$dlg.ShowDialog(\$owner) -eq [System.Windows.Forms.DialogResult]::OK) {
                   ),
                 ],
               ),
+              if (_pingResults.isNotEmpty && sources.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Builder(
+                  builder: (_) {
+                    final okCount =
+                        sources
+                            .where((s) => _pingResults[s.id]?.ok == true)
+                            .length;
+                    final failedEnabledCount =
+                        sources
+                            .where(
+                              (s) =>
+                                  s.isEnabled &&
+                                  _pingResults[s.id]?.ok == false,
+                            )
+                            .length;
+                    return Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: AppColors.surface,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: AppColors.border),
+                      ),
+                      child: Wrap(
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 12,
+                        runSpacing: 6,
+                        children: [
+                          Text(
+                            '体检结果：可用 $okCount 个 · 失效未停用 $failedEnabledCount 个',
+                            style: const TextStyle(
+                              fontSize: 13,
+                              color: AppColors.textSecondary,
+                            ),
+                          ),
+                          Wrap(
+                            spacing: 8,
+                            children: [
+                              if (okCount > 1)
+                                TextButton.icon(
+                                  onPressed: _sortSourcesByLatency,
+                                  icon: const Icon(Icons.sort_rounded, size: 16),
+                                  label: const Text('按延迟优选排序'),
+                                ),
+                              if (failedEnabledCount > 0)
+                                TextButton.icon(
+                                  onPressed: _disableFailedSources,
+                                  icon: const Icon(
+                                    Icons.power_off_outlined,
+                                    size: 16,
+                                    color: AppColors.warning,
+                                  ),
+                                  label: Text(
+                                    '停用失效源 ($failedEnabledCount)',
+                                    style: const TextStyle(
+                                      color: AppColors.warning,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ],
               const SizedBox(height: 8),
               if (sources.isEmpty)
                 const Card(
@@ -654,7 +911,11 @@ if (\$dlg.ShowDialog(\$owner) -eq [System.Windows.Forms.DialogResult]::OK) {
                   (sub) => Card(
                     margin: const EdgeInsets.only(bottom: 8),
                     child: ListTile(
-                      leading: const Icon(Icons.live_tv_outlined),
+                      leading: Switch(
+                        value: sub.isEnabled,
+                        onChanged:
+                            (v) => widget.controller.toggleIptv(sub.id, v),
+                      ),
                       title: Text(sub.name),
                       subtitle: Text(
                         sub.url,
@@ -756,6 +1017,75 @@ if (\$dlg.ShowDialog(\$owner) -eq [System.Windows.Forms.DialogResult]::OK) {
                       ),
                     ),
                   ],
+                ),
+              ),
+              const SizedBox(height: 20),
+              Text(
+                '时光机 · 全量个人数据备份与跨端迁移',
+                style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.bold,
+                    ),
+              ),
+              const SizedBox(height: 8),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '当前本地资产：${sources.length} 个点播源 · ${iptvSubs.length} 个直播源 · ${widget.controller.favorites.length} 部追剧收藏 · ${widget.controller.history.length} 条历史 · ${widget.controller.moments.length} 幕光影瞬间',
+                        style: const TextStyle(
+                          color: AppColors.textSecondary,
+                          height: 1.5,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          FilledButton.icon(
+                            onPressed: () async {
+                              final json =
+                                  widget.controller.exportFullBackupJson();
+                              await Clipboard.setData(ClipboardData(text: json));
+                              if (context.mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text(
+                                      '已复制全量备份数据包到剪贴板，可粘贴保存或发往其他设备恢复',
+                                    ),
+                                  ),
+                                );
+                              }
+                            },
+                            icon: const Icon(
+                              Icons.backup_outlined,
+                              size: 17,
+                            ),
+                            label: const Text('复制全量备份'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: _restoreBackupFromFile,
+                            icon: const Icon(
+                              Icons.restore_page_outlined,
+                              size: 17,
+                            ),
+                            label: const Text('从备份文件恢复'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: _showPasteBackupRestoreDialog,
+                            icon: const Icon(
+                              Icons.content_paste_go_rounded,
+                              size: 17,
+                            ),
+                            label: const Text('粘贴备份恢复'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ],

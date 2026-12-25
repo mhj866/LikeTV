@@ -101,3 +101,73 @@ class LiveHealth {
 
 int routeId(String url) =>
     url.codeUnits.fold<int>(17, (hash, c) => (hash * 31 + c) & 0x7fffffff);
+
+String liveChannelIdentity(IptvChannel c) {
+  final id = c.tvgId.trim();
+  return '${channelKey(c.name)}|${id == "0" ? "" : id.split("@").first}';
+}
+
+String cleanLiveChannelName(String rawName) {
+  final trimmed = rawName.replaceFirst(RegExp(r'\s+\d{3,4}P.*$'), '').trim();
+  return trimmed.isEmpty ? rawName : trimmed;
+}
+
+class MergedLiveChannel {
+  const MergedLiveChannel({
+    required this.identity,
+    required this.displayName,
+    required this.primary,
+    required this.routes,
+  });
+
+  final String identity;
+  final String displayName;
+  final IptvChannel primary;
+  final List<String> routes;
+
+  String get group => primary.group;
+  String get logoUrl => primary.logoUrl;
+  int get routeCount => routes.length;
+}
+
+List<MergedLiveChannel> mergeLiveChannels(List<IptvChannel> rawChannels) {
+  final groups = <MergedLiveChannel>[];
+  for (final ch in rawChannels) {
+    final existingIdx = groups.indexWhere((g) => sameChannel(g.primary, ch));
+    if (existingIdx < 0) {
+      groups.add(
+        MergedLiveChannel(
+          identity: liveChannelIdentity(ch),
+          displayName: cleanLiveChannelName(ch.name),
+          primary: ch,
+          routes: [ch.url],
+        ),
+      );
+    } else {
+      final prev = groups[existingIdx];
+      final nextRoutes =
+          prev.routes.contains(ch.url) ? prev.routes : [...prev.routes, ch.url];
+      final betterPrimary =
+          prev.primary.logoUrl.isEmpty && ch.logoUrl.isNotEmpty
+              ? IptvChannel(
+                name: prev.primary.name,
+                url: prev.primary.url,
+                group: prev.primary.group,
+                logoUrl: ch.logoUrl,
+                tvgId:
+                    prev.primary.tvgId.isNotEmpty
+                        ? prev.primary.tvgId
+                        : ch.tvgId,
+                subscriptionId: prev.primary.subscriptionId,
+              )
+              : prev.primary;
+      groups[existingIdx] = MergedLiveChannel(
+        identity: prev.identity,
+        displayName: prev.displayName,
+        primary: betterPrimary,
+        routes: nextRoutes,
+      );
+    }
+  }
+  return groups;
+}

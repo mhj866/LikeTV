@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../models/moment.dart';
 import '../models/video_item.dart';
 import '../services/app_controller.dart';
@@ -6,9 +7,26 @@ import '../theme/app_theme.dart';
 import '../widgets/focus_tile.dart';
 import 'video_detail_screen.dart';
 
+enum _MomentAction { edit, copyStub, remove }
+
 class MomentsView extends StatelessWidget {
   const MomentsView({super.key, required this.controller});
   final AppController controller;
+
+  Future<void> _copyTicketStub(BuildContext context, Moment m) async {
+    final e = m.entry;
+    final quote = m.note.trim().isEmpty ? '（光影定格的一幕）' : '“${m.note.trim()}”';
+    final epPart = e.episodeTitle.isNotEmpty ? ' · ${e.episodeTitle}' : '';
+    final stub =
+        '🎬《${e.title}》$epPart · ${m.time}\n$quote\n—— 珍藏于 LikeTV 暮色放映室';
+    await Clipboard.setData(ClipboardData(text: stub));
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('已复制台词票根到剪贴板')),
+      );
+    }
+  }
+
   Future<void> _edit(BuildContext context, Moment m, bool remove) async {
     var note = m.note;
     final ok = await showDialog<bool>(
@@ -110,7 +128,7 @@ class MomentsView extends StatelessWidget {
         maxCrossAxisExtent: 500,
         mainAxisSpacing: 14,
         crossAxisSpacing: 14,
-        mainAxisExtent: MediaQuery.textScalerOf(context).scale(160) + 54,
+        mainAxisExtent: MediaQuery.textScalerOf(context).scale(164) + 56,
       ),
       itemCount: moments.length,
       itemBuilder: (_, i) {
@@ -127,13 +145,22 @@ class MomentsView extends StatelessWidget {
                   fit: BoxFit.cover,
                   alignment: Alignment(.3 + (i % 3) * .25, 0),
                 ),
+                if (e.posterUrl.isNotEmpty)
+                  Opacity(
+                    opacity: 0.34,
+                    child: Image.network(
+                      e.posterUrl,
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                    ),
+                  ),
                 const DecoratedBox(
                   decoration: BoxDecoration(
                     gradient: LinearGradient(
                       begin: Alignment.topRight,
                       end: Alignment.bottomLeft,
                       colors: [
-                        Color(0x550e0e16),
+                        Color(0x660e0e16),
                         Color(0xee0e0e16),
                         Color(0xff14131c),
                       ],
@@ -141,7 +168,7 @@ class MomentsView extends StatelessWidget {
                   ),
                 ),
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 6, 10, 16),
+                  padding: const EdgeInsets.fromLTRB(16, 6, 10, 14),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -161,17 +188,30 @@ class MomentsView extends StatelessWidget {
                             ),
                           ),
                           const Spacer(),
-                          PopupMenuButton<bool>(
+                          PopupMenuButton<_MomentAction>(
                             tooltip: '管理瞬间',
-                            onSelected: (v) => _edit(context, m, v),
+                            onSelected: (action) {
+                              switch (action) {
+                                case _MomentAction.edit:
+                                  _edit(context, m, false);
+                                case _MomentAction.copyStub:
+                                  _copyTicketStub(context, m);
+                                case _MomentAction.remove:
+                                  _edit(context, m, true);
+                              }
+                            },
                             itemBuilder:
                                 (_) => const [
                                   PopupMenuItem(
-                                    value: false,
+                                    value: _MomentAction.edit,
                                     child: Text('编辑短评'),
                                   ),
                                   PopupMenuItem(
-                                    value: true,
+                                    value: _MomentAction.copyStub,
+                                    child: Text('复制台词票根'),
+                                  ),
+                                  PopupMenuItem(
+                                    value: _MomentAction.remove,
                                     child: Text('删除瞬间'),
                                   ),
                                 ],
@@ -205,7 +245,7 @@ class MomentsView extends StatelessWidget {
                           fontSize: 13,
                         ),
                       ),
-                      const SizedBox(height: 12),
+                      const SizedBox(height: 10),
                       if (e.durationMs > 0)
                         LinearProgressIndicator(
                           value: e.progress,

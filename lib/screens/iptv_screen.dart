@@ -25,11 +25,8 @@ class IptvScreen extends StatefulWidget {
 class _IptvScreenState extends State<IptvScreen> {
   late final Set<String> _stars = widget.controller.storage.starredChannels;
   bool _onlyStars = false;
+  bool _onlyRecent = false;
   final _search = TextEditingController();
-  String _key(IptvChannel c) {
-    final id = c.tvgId.trim();
-    return '${channelKey(c.name)}|${id == "0" ? "" : id.split("@").first}';
-  }
 
   Future<void> _toggleStar(String key) async {
     setState(() {
@@ -53,7 +50,7 @@ class _IptvScreenState extends State<IptvScreen> {
   bool _loading = false;
   String? _error;
   int _request = 0;
-  List<IptvChannel> _channels = [];
+  List<MergedLiveChannel> _mergedChannels = [];
 
   @override
   void initState() {
@@ -66,7 +63,10 @@ class _IptvScreenState extends State<IptvScreen> {
   void _onControllerChanged() {
     if (!mounted) return;
     final subs = _subs;
-    if (listEquals(subs, _observed)) return;
+    if (listEquals(subs, _observed)) {
+      setState(() {});
+      return;
+    }
     _observed = subs;
     if (subs.isEmpty) {
       setState(() {
@@ -75,7 +75,7 @@ class _IptvScreenState extends State<IptvScreen> {
         _error = null;
         _loadedUrl = null;
         _selectedSubId = null;
-        _channels = [];
+        _mergedChannels = [];
       });
     } else if (_selectedSubId == null ||
         !subs.any((s) => s.id == _selectedSubId)) {
@@ -101,10 +101,11 @@ class _IptvScreenState extends State<IptvScreen> {
     setState(() {
       if (_selectedSubId != sub.id || _loadedUrl != sub.url) {
         _loadedUrl = sub.url;
-        _channels = [];
+        _mergedChannels = [];
         _filterQuery = '';
         _search.clear();
         _onlyStars = false;
+        _onlyRecent = false;
       }
       _selectedSubId = sub.id;
       _selectedGroup = '全部';
@@ -118,7 +119,7 @@ class _IptvScreenState extends State<IptvScreen> {
       );
       if (!mounted || request != _request || sub.id != _selectedSubId) return;
       setState(() {
-        _channels = list;
+        _mergedChannels = mergeLiveChannels(list);
         _loading = false;
       });
     } catch (e) {
@@ -140,31 +141,54 @@ class _IptvScreenState extends State<IptvScreen> {
   @override
   Widget build(BuildContext context) {
     final subs = _subs;
-    final groups = <String>{'全部', ..._channels.map((c) => c.group)}.toList();
-    final filtered =
-        _channels.where((c) {
-          final groupMatch =
-              _onlyStars
-                  ? _stars.contains(_key(c))
-                  : _selectedGroup == '全部' || c.group == _selectedGroup;
-          final queryMatch =
-              _filterQuery.isEmpty ||
-              c.name
-                  .toLowerCase()
-                  .replaceAll('-', '')
-                  .contains(_filterQuery.toLowerCase().replaceAll('-', ''));
-          return groupMatch && queryMatch;
-        }).toList();
+    final recents = widget.controller.recentChannels;
+    final hasRecents = _mergedChannels.any(
+      (c) => recents.contains(c.identity),
+    );
+    final groups =
+        <String>{'全部', ..._mergedChannels.map((c) => c.group)}.toList();
+
+    List<MergedLiveChannel> filtered;
+    if (_onlyRecent) {
+      final byId = {for (final c in _mergedChannels) c.identity: c};
+      filtered = [
+        for (final key in recents)
+          if (byId[key] != null) byId[key]!,
+      ];
+    } else {
+      filtered =
+          _mergedChannels.where((c) {
+            final groupMatch =
+                _onlyStars
+                    ? _stars.contains(c.identity)
+                    : _selectedGroup == '全部' || c.group == _selectedGroup;
+            return groupMatch;
+          }).toList();
+    }
+
+    if (_filterQuery.isNotEmpty) {
+      final q = _filterQuery.toLowerCase().replaceAll('-', '');
+      filtered =
+          filtered
+              .where(
+                (c) =>
+                    c.displayName.toLowerCase().replaceAll('-', '').contains(q) ||
+                    c.group.toLowerCase().contains(q),
+              )
+              .toList();
+    }
 
     final compact = MediaQuery.sizeOf(context).width < 700;
     final sub = subs.where((s) => s.id == _selectedSubId).firstOrNull;
     final pad = compact ? 16.0 : 28.0;
+
     return CustomScrollView(
       slivers: [
         SliverPadding(
           padding: EdgeInsets.fromLTRB(pad, 12, pad, 14),
           sliver: SliverToBoxAdapter(
             child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Row(
                   children: [
@@ -175,6 +199,16 @@ class _IptvScreenState extends State<IptvScreen> {
                         fontWeight: FontWeight.bold,
                       ),
                     ),
+                    if (_mergedChannels.isNotEmpty) ...[
+                      const SizedBox(width: 10),
+                      Text(
+                        '${_mergedChannels.length} 台',
+                        style: const TextStyle(
+                          color: AppColors.textMuted,
+                          fontSize: 13,
+                        ),
+                      ),
+                    ],
                     const SizedBox(width: 14),
                     if (sub != null) ...[
                       Expanded(
@@ -240,14 +274,13 @@ class _IptvScreenState extends State<IptvScreen> {
                                 icon: const Icon(Icons.close),
                               ),
                       prefixIcon: const Icon(Icons.search),
-                      hintText: '搜索频道名称或台号',
+                      hintText: '搜索频道名称、分组或台号',
                     ),
                   ),
-                  const SizedBox(height: 14),
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: Wrap(
-                      spacing: 8,
+                  const SizedBox(height: 12),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
                       children: [
                         ChoiceChip(
                           avatar: const Icon(
@@ -261,36 +294,74 @@ class _IptvScreenState extends State<IptvScreen> {
                           onSelected:
                               (v) => setState(() {
                                 _onlyStars = v;
+                                _onlyRecent = false;
                                 _selectedGroup = '全部';
                               }),
                         ),
-                        for (final g in groups)
+                        const SizedBox(width: 8),
+                        if (hasRecents) ...[
                           ChoiceChip(
+                            avatar: const Icon(
+                              Icons.history_rounded,
+                              color: AppColors.primary,
+                              size: 17,
+                            ),
                             showCheckmark: false,
-                            label: Text(g),
-                            selected: !_onlyStars && _selectedGroup == g,
+                            label: const Text('常看'),
+                            selected: _onlyRecent,
                             onSelected:
-                                (_) => setState(() {
+                                (v) => setState(() {
+                                  _onlyRecent = v;
                                   _onlyStars = false;
-                                  _selectedGroup = g;
+                                  _selectedGroup = '全部';
                                 }),
+                          ),
+                          const SizedBox(width: 8),
+                        ],
+                        for (final g in groups)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 8),
+                            child: ChoiceChip(
+                              showCheckmark: false,
+                              label: Text(g),
+                              selected:
+                                  !_onlyStars &&
+                                  !_onlyRecent &&
+                                  _selectedGroup == g,
+                              onSelected:
+                                  (_) => setState(() {
+                                    _onlyStars = false;
+                                    _onlyRecent = false;
+                                    _selectedGroup = g;
+                                  }),
+                            ),
                           ),
                       ],
                     ),
                   ),
                 ],
                 if (_loading)
-                  const LinearProgressIndicator()
+                  const Padding(
+                    padding: EdgeInsets.only(top: 12),
+                    child: LinearProgressIndicator(),
+                  )
                 else if (sub == null || _error != null)
-                  TextButton(
-                    onPressed: widget.onGoToSettings,
-                    child: Text(sub == null ? '添加直播源' : '暂时无法加载，检查直播源'),
+                  Center(
+                    child: TextButton(
+                      onPressed: widget.onGoToSettings,
+                      child: Text(sub == null ? '添加直播源' : '暂时无法加载，检查直播源'),
+                    ),
                   )
                 else if (filtered.isEmpty)
-                  Text(
-                    _onlyStars && _filterQuery.isEmpty
-                        ? '点频道右侧的星星，就能在这里找到它'
-                        : '没有匹配的频道',
+                  Padding(
+                    padding: const EdgeInsets.only(top: 16),
+                    child: Center(
+                      child: Text(
+                        _onlyStars && _filterQuery.isEmpty
+                            ? '点频道右侧的星星，就能在这里找到它'
+                            : '没有匹配的频道',
+                      ),
+                    ),
                   ),
               ],
             ),
@@ -308,20 +379,15 @@ class _IptvScreenState extends State<IptvScreen> {
               ),
               itemCount: filtered.length,
               itemBuilder: (_, i) {
-                final ch = filtered[i];
-                final key = _key(ch);
-                final starred = _stars.contains(key);
-                final name = ch.name.replaceFirst(
-                  RegExp(r'\s+\d{3,4}P.*$'),
-                  '',
-                );
-                final icon = Icon(
+                final item = filtered[i];
+                final starred = _stars.contains(item.identity);
+                const icon = Icon(
                   Icons.live_tv_rounded,
                   color: AppColors.primary,
                   size: 26,
                 );
                 return FocusTile(
-                  onTap: () => _playChannel(ch),
+                  onTap: () => _playChannel(item),
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 16),
                     decoration: BoxDecoration(
@@ -346,10 +412,10 @@ class _IptvScreenState extends State<IptvScreen> {
                             borderRadius: BorderRadius.circular(10),
                           ),
                           child:
-                              ch.logoUrl.isEmpty
+                              item.logoUrl.isEmpty
                                   ? icon
                                   : Image.network(
-                                    ch.logoUrl,
+                                    item.logoUrl,
                                     cacheWidth: 128,
                                     fit: BoxFit.contain,
                                     errorBuilder: (_, __, ___) => icon,
@@ -362,7 +428,7 @@ class _IptvScreenState extends State<IptvScreen> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                name,
+                                item.displayName,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
@@ -371,21 +437,50 @@ class _IptvScreenState extends State<IptvScreen> {
                                 ),
                               ),
                               const SizedBox(height: 5),
-                              Text(
-                                ch.group,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  color: AppColors.textMuted,
-                                  fontSize: 12,
-                                ),
+                              Row(
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      item.group,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: AppColors.textMuted,
+                                        fontSize: 12,
+                                      ),
+                                    ),
+                                  ),
+                                  if (item.routeCount > 1) ...[
+                                    const SizedBox(width: 6),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 6,
+                                        vertical: 1.5,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: AppColors.primary.withValues(
+                                          alpha: 0.14,
+                                        ),
+                                        borderRadius: BorderRadius.circular(6),
+                                      ),
+                                      child: Text(
+                                        '${item.routeCount} 线',
+                                        style: const TextStyle(
+                                          color: AppColors.primary,
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ],
                               ),
                             ],
                           ),
                         ),
                         IconButton(
                           tooltip: starred ? '取消星标' : '添加星标',
-                          onPressed: () => _toggleStar(key),
+                          onPressed: () => _toggleStar(item.identity),
                           icon: Icon(
                             starred
                                 ? Icons.star_rounded
@@ -407,19 +502,16 @@ class _IptvScreenState extends State<IptvScreen> {
     );
   }
 
-  void _playChannel(IptvChannel ch) {
+  void _playChannel(MergedLiveChannel target) {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder:
             (_) => PlayerScreen.live(
               controller: widget.controller,
-              title: ch.name,
-              channel: ch,
-              routes:
-                  _channels
-                      .where((c) => sameChannel(ch, c))
-                      .map((c) => c.url)
-                      .toList(),
+              title: target.displayName,
+              channel: target.primary,
+              routes: target.routes,
+              channelCatalog: _mergedChannels,
             ),
       ),
     );

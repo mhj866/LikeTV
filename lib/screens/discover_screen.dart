@@ -28,14 +28,24 @@ class DiscoverScreen extends StatefulWidget {
 }
 
 class DiscoverScreenState extends State<DiscoverScreen> {
+  static const _trendingModeId = '__multi_source_trending__';
+  static const _categories = ['全部', '电影', '剧集', '动漫', '综艺'];
+
   final ScrollController _scrollCtrl = ScrollController();
 
   bool _searching = false;
   bool _loadingLatest = false;
+  bool _loadingMore = false;
+  bool _hasMore = true;
+  int _currentPage = 1;
+  String _selectedCategory = '全部';
+  String _searchCategory = '全部';
   String _activeKeyword = '';
   String? _feedSourceId;
+  bool _useTrendingMode = false;
   AggregatedSearchResult? _searchResult;
   List<VideoItem> _latestFeed = [];
+  List<AggregatedVideo> _trendingFeed = [];
   String? _latestError;
   int _searchEpoch = 0;
   int _latestEpoch = 0;
@@ -54,34 +64,52 @@ class DiscoverScreenState extends State<DiscoverScreen> {
   @override
   void initState() {
     super.initState();
+    _scrollCtrl.addListener(_onScroll);
     widget.controller.addListener(_onControllerChanged);
     _loadLatestIfNeeded();
+  }
+
+  void _onScroll() {
+    if (!_scrollCtrl.hasClients) return;
+    if (_activeKeyword.isNotEmpty || _loadingLatest || _loadingMore || !_hasMore) {
+      return;
+    }
+    final pos = _scrollCtrl.position;
+    if (pos.pixels >= pos.maxScrollExtent - 380) {
+      _loadNextPage();
+    }
   }
 
   void _onControllerChanged() {
     if (mounted) {
       final currentSourceId = _currentFeedSource?.id;
-      final sourceChanged = currentSourceId != _feedSourceId;
+      final sourceChanged = !_useTrendingMode && currentSourceId != _feedSourceId;
       setState(() {});
       if (sourceChanged ||
           (!_loadingLatest &&
               widget.controller.enabledSources.isNotEmpty &&
-              (_latestFeed.isEmpty && _latestError == null))) {
+              (_latestFeed.isEmpty &&
+                  _trendingFeed.isEmpty &&
+                  _latestError == null))) {
         _latestFeed = [];
+        _trendingFeed = [];
         _loadLatestIfNeeded(force: true);
       }
     }
   }
 
   Future<void> _loadLatestIfNeeded({bool force = false}) async {
+    final enabled = widget.controller.enabledSources;
     final feedSource = _currentFeedSource;
-    if (feedSource == null) {
+    if (enabled.isEmpty || feedSource == null) {
       _latestEpoch++;
       setState(() {
         _feedSourceId = null;
         _latestFeed = [];
+        _trendingFeed = [];
         _latestError = null;
         _loadingLatest = false;
+        _loadingMore = false;
       });
       return;
     }
@@ -90,21 +118,96 @@ class DiscoverScreenState extends State<DiscoverScreen> {
     setState(() {
       _feedSourceId = feedSource.id;
       _loadingLatest = true;
+      _loadingMore = false;
+      _currentPage = 1;
+      _hasMore = true;
       _latestError = null;
     });
     try {
-      final items = await widget.controller.cms.fetchLatest(feedSource);
-      if (!mounted || epoch != _latestEpoch) return;
-      setState(() {
-        _latestFeed = items;
-        _loadingLatest = false;
-      });
+      if (_useTrendingMode) {
+        final groups = await widget.controller.cms.fetchTrendingAcrossSources(
+          enabled,
+          page: 1,
+          category: _selectedCategory,
+        );
+        if (!mounted || epoch != _latestEpoch) return;
+        setState(() {
+          _trendingFeed = groups;
+          _latestFeed = groups.map((g) => g.primary).toList();
+          _hasMore = groups.length >= 12;
+          _loadingLatest = false;
+        });
+      } else {
+        final items = await widget.controller.cms.fetchCatalogPage(
+          feedSource,
+          page: 1,
+          category: _selectedCategory,
+        );
+        if (!mounted || epoch != _latestEpoch) return;
+        setState(() {
+          _latestFeed = items;
+          _trendingFeed = [];
+          _hasMore = items.length >= 12;
+          _loadingLatest = false;
+        });
+      }
     } catch (e) {
       if (!mounted || epoch != _latestEpoch) return;
       setState(() {
         _latestError = '拉取最新推荐失败：$e';
         _loadingLatest = false;
       });
+    }
+  }
+
+  Future<void> _loadNextPage() async {
+    final enabled = widget.controller.enabledSources;
+    final feedSource = _currentFeedSource;
+    if (_loadingLatest || _loadingMore || !_hasMore || feedSource == null) {
+      return;
+    }
+    final epoch = _latestEpoch;
+    final nextPage = _currentPage + 1;
+    setState(() => _loadingMore = true);
+    try {
+      if (_useTrendingMode) {
+        final moreGroups = await widget.controller.cms.fetchTrendingAcrossSources(
+          enabled,
+          page: nextPage,
+          category: _selectedCategory,
+        );
+        if (!mounted || epoch != _latestEpoch) return;
+        final combined = CmsService.aggregateByTitle([
+          ..._trendingFeed.expand((g) => g.variants),
+          ...moreGroups.expand((g) => g.variants),
+        ]);
+        final added = combined.length > _trendingFeed.length;
+        setState(() {
+          _trendingFeed = combined;
+          _latestFeed = combined.map((g) => g.primary).toList();
+          _currentPage = nextPage;
+          _hasMore = added && moreGroups.isNotEmpty;
+          _loadingMore = false;
+        });
+      } else {
+        final more = await widget.controller.cms.fetchCatalogPage(
+          feedSource,
+          page: nextPage,
+          category: _selectedCategory,
+        );
+        if (!mounted || epoch != _latestEpoch) return;
+        final seen = _latestFeed.map((e) => e.uniqueKey).toSet();
+        final fresh = more.where((e) => seen.add(e.uniqueKey)).toList();
+        setState(() {
+          _latestFeed = [..._latestFeed, ...fresh];
+          _currentPage = nextPage;
+          _hasMore = fresh.isNotEmpty && more.length >= 10;
+          _loadingMore = false;
+        });
+      }
+    } catch (_) {
+      if (!mounted || epoch != _latestEpoch) return;
+      setState(() => _loadingMore = false);
     }
   }
 
@@ -115,6 +218,7 @@ class DiscoverScreenState extends State<DiscoverScreen> {
       _searchEpoch++;
       setState(() {
         _activeKeyword = '';
+        _searchCategory = '全部';
         _searching = false;
         _searchResult = null;
       });
@@ -135,6 +239,7 @@ class DiscoverScreenState extends State<DiscoverScreen> {
 
     setState(() {
       _activeKeyword = keyword;
+      _searchCategory = '全部';
       _searching = true;
       _searchResult = null;
     });
@@ -165,7 +270,12 @@ class DiscoverScreenState extends State<DiscoverScreen> {
     }
     final pick = await showDialog<VideoItem>(
       context: context,
-      builder: (_) => MovieTicket(deck: deck, controller: widget.controller),
+      builder:
+          (_) => MovieTicket(
+            deck: deck,
+            feed: _latestFeed,
+            controller: widget.controller,
+          ),
     );
     if (mounted && pick != null) _openDetail([pick]);
   }
@@ -177,6 +287,10 @@ class DiscoverScreenState extends State<DiscoverScreen> {
             (_) => VideoDetailScreen(
               controller: widget.controller,
               variants: variants,
+              onSearchCreator: (name) {
+                Navigator.of(context).popUntil((route) => route.isFirst);
+                search(name);
+              },
             ),
       ),
     );
@@ -200,6 +314,10 @@ class DiscoverScreenState extends State<DiscoverScreen> {
               controller: widget.controller,
               variants: [item],
               resume: true,
+              onSearchCreator: (name) {
+                Navigator.of(context).popUntil((route) => route.isFirst);
+                search(name);
+              },
             ),
       ),
     );
@@ -216,12 +334,23 @@ class DiscoverScreenState extends State<DiscoverScreen> {
   Widget build(BuildContext context) {
     final history = widget.controller.history;
     final last = history.firstOrNull;
-    final results = _searchResult?.groups;
+    final rawResults = _searchResult?.groups;
     final searching = _activeKeyword.isNotEmpty;
+    final results =
+        rawResults == null || _searchCategory == '全部'
+            ? rawResults
+            : rawResults
+                .where((g) => CmsService.matchesCategory(g.primary, _searchCategory))
+                .toList();
     final compact = MediaQuery.sizeOf(context).width < 700;
     final pad = compact ? 16.0 : 28.0;
     final source = _currentFeedSource;
-    final count = searching ? (results?.length ?? 0) : _latestFeed.length;
+    final count =
+        searching
+            ? (results?.length ?? 0)
+            : (_useTrendingMode ? _trendingFeed.length : _latestFeed.length);
+    final updatedFavCount = widget.controller.updatedFavoritesCount;
+
     return CustomScrollView(
       controller: _scrollCtrl,
       slivers: [
@@ -301,6 +430,14 @@ class DiscoverScreenState extends State<DiscoverScreen> {
                                   letterSpacing: 2,
                                 ),
                               ),
+                              if (updatedFavCount > 0) ...[
+                                const SizedBox(width: 12),
+                                GlassPill(
+                                  label: '$updatedFavCount 部追剧有新集',
+                                  icon: Icons.notifications_active_outlined,
+                                  color: AppColors.primary,
+                                ),
+                              ],
                             ],
                           ),
                           const SizedBox(height: 9),
@@ -458,83 +595,178 @@ class DiscoverScreenState extends State<DiscoverScreen> {
           ),
         SliverToBoxAdapter(
           child: Padding(
-            padding: EdgeInsets.fromLTRB(pad, 6, pad, 12),
-            child: Row(
+            padding: EdgeInsets.fromLTRB(pad, 6, pad, 6),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                if (searching) BackButton(onPressed: widget.onHome),
-                Expanded(
-                  child: Text(
-                    searching ? '“$_activeKeyword” · $count 部' : '最近更新',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: compact ? 19 : 23,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ),
-                if (!searching && source != null) ...[
-                  Expanded(
-                    child: Align(
-                      alignment: Alignment.centerRight,
-                      child: PopupMenuButton<VideoSource>(
-                        tooltip: '切换推荐源',
-                        initialValue: source,
-                        onSelected: (s) {
-                          _feedSourceId = s.id;
-                          _latestFeed = [];
-                          _loadLatestIfNeeded(force: true);
-                        },
-                        itemBuilder:
-                            (_) => [
-                              for (final s in widget.controller.enabledSources)
-                                PopupMenuItem(value: s, child: Text(s.name)),
-                            ],
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 12),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Flexible(
-                                child: Text(
-                                  source.name,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    color: AppColors.textSecondary,
-                                  ),
-                                ),
-                              ),
-                              const Icon(Icons.keyboard_arrow_down_rounded),
-                            ],
-                          ),
+                Row(
+                  children: [
+                    if (searching) BackButton(onPressed: widget.onHome),
+                    Expanded(
+                      child: Text(
+                        searching ? '“$_activeKeyword” · $count 部' : '最近更新',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: compact ? 19 : 23,
+                          fontWeight: FontWeight.bold,
                         ),
                       ),
                     ),
-                  ),
-                  IconButton(
-                    tooltip: '刷新',
-                    onPressed: () => _loadLatestIfNeeded(force: true),
-                    icon: const Icon(Icons.refresh_rounded),
-                  ),
-                ],
-                if (searching && (_searchResult?.failures.isNotEmpty ?? false))
-                  IconButton(
-                    tooltip: '未响应的源',
-                    icon: const Icon(Icons.info_outline),
-                    onPressed:
-                        () => showDialog<void>(
-                          context: context,
-                          builder:
-                              (_) => AlertDialog(
-                                scrollable: true,
-                                title: const Text('未响应的源'),
-                                content: Text(
-                                  _searchResult!.failures
-                                      .map((f) => f.sourceName)
-                                      .join('、'),
-                                ),
+                    if (!searching && source != null) ...[
+                      Expanded(
+                        child: Align(
+                          alignment: Alignment.centerRight,
+                          child: PopupMenuButton<String>(
+                            tooltip: '切换推荐源',
+                            initialValue:
+                                _useTrendingMode ? _trendingModeId : source.id,
+                            onSelected: (selectedId) {
+                              setState(() {
+                                if (selectedId == _trendingModeId) {
+                                  _useTrendingMode = true;
+                                } else {
+                                  _useTrendingMode = false;
+                                  _feedSourceId = selectedId;
+                                }
+                                _latestFeed = [];
+                                _trendingFeed = [];
+                              });
+                              _loadLatestIfNeeded(force: true);
+                            },
+                            itemBuilder:
+                                (_) => [
+                                  if (widget.controller.enabledSources.length > 1)
+                                    const PopupMenuItem<String>(
+                                      value: _trendingModeId,
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                            Icons.local_fire_department_rounded,
+                                            size: 18,
+                                            color: AppColors.primary,
+                                          ),
+                                          SizedBox(width: 6),
+                                          Text('多源热映聚合'),
+                                        ],
+                                      ),
+                                    ),
+                                  for (final s in widget.controller.enabledSources)
+                                    PopupMenuItem<String>(
+                                      value: s.id,
+                                      child: Text(s.name),
+                                    ),
+                                ],
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 10),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (_useTrendingMode)
+                                    const Padding(
+                                      padding: EdgeInsets.only(right: 4),
+                                      child: Icon(
+                                        Icons.local_fire_department_rounded,
+                                        size: 16,
+                                        color: AppColors.primary,
+                                      ),
+                                    ),
+                                  Flexible(
+                                    child: Text(
+                                      _useTrendingMode ? '多源热映聚合' : source.name,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color:
+                                            _useTrendingMode
+                                                ? AppColors.primary
+                                                : AppColors.textSecondary,
+                                      ),
+                                    ),
+                                  ),
+                                  const Icon(Icons.keyboard_arrow_down_rounded),
+                                ],
                               ),
+                            ),
+                          ),
                         ),
+                      ),
+                      IconButton(
+                        tooltip: '刷新',
+                        onPressed: () => _loadLatestIfNeeded(force: true),
+                        icon: const Icon(Icons.refresh_rounded),
+                      ),
+                    ],
+                    if (searching && (_searchResult?.failures.isNotEmpty ?? false))
+                      IconButton(
+                        tooltip: '未响应的源',
+                        icon: const Icon(Icons.info_outline),
+                        onPressed:
+                            () => showDialog<void>(
+                              context: context,
+                              builder:
+                                  (_) => AlertDialog(
+                                    scrollable: true,
+                                    title: const Text('未响应的源'),
+                                    content: Text(
+                                      _searchResult!.failures
+                                          .map((f) => f.sourceName)
+                                          .join('、'),
+                                    ),
+                                  ),
+                            ),
+                      ),
+                  ],
+                ),
+                if (!searching && source != null)
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.only(top: 2, bottom: 6),
+                    child: Row(
+                      children: [
+                        for (final cat in _categories)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 8),
+                            child: ChoiceChip(
+                              showCheckmark: false,
+                              visualDensity: VisualDensity.compact,
+                              label: Text(cat),
+                              selected: _selectedCategory == cat,
+                              onSelected: (_) {
+                                if (_selectedCategory == cat) return;
+                                setState(() {
+                                  _selectedCategory = cat;
+                                  _latestFeed = [];
+                                  _trendingFeed = [];
+                                });
+                                _loadLatestIfNeeded(force: true);
+                              },
+                            ),
+                          ),
+                      ],
+                    ),
+                  )
+                else if (searching && (rawResults?.isNotEmpty ?? false))
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.only(top: 2, bottom: 6),
+                    child: Row(
+                      children: [
+                        for (final cat in _categories)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 8),
+                            child: ChoiceChip(
+                              showCheckmark: false,
+                              visualDensity: VisualDensity.compact,
+                              label: Text(cat),
+                              selected: _searchCategory == cat,
+                              onSelected: (_) {
+                                setState(() => _searchCategory = cat);
+                              },
+                            ),
+                          ),
+                      ],
+                    ),
                   ),
               ],
             ),
@@ -565,27 +797,76 @@ class DiscoverScreenState extends State<DiscoverScreen> {
             ),
           ),
         SliverPadding(
-          padding: EdgeInsets.fromLTRB(pad, 0, pad, 28),
+          padding: EdgeInsets.fromLTRB(pad, 4, pad, 16),
           sliver: _buildPosterSliverGrid(
             context,
             itemCount: count,
             itemBuilder: (_, i) {
-              final group = searching ? results![i] : null;
+              final group =
+                  searching
+                      ? results![i]
+                      : (_useTrendingMode ? _trendingFeed[i] : null);
               final v = group?.primary ?? _latestFeed[i];
+              final hist = widget.controller.historyFor(v);
+              final fav = widget.controller.favoriteFor(v);
               return PosterCard(
                 title: v.title,
                 posterUrl: v.posterUrl,
-                remarks: v.remarks,
-                badgeText: group == null ? '' : '${group.sourceCount} 个源',
+                remarks: fav?.displayRemarks.isNotEmpty == true && v.remarks.isEmpty
+                    ? fav!.displayRemarks
+                    : v.remarks,
+                badgeText:
+                    group == null || group.sourceCount <= 1
+                        ? (_useTrendingMode && group != null
+                            ? v.sourceName
+                            : '')
+                        : '${group.sourceCount} 个源',
                 subtitle: [
                   v.year,
                   v.typeName,
                 ].where((s) => s.isNotEmpty).join(' · '),
+                progress: hist?.progress,
+                isFavorite: fav != null,
+                hasUpdate: fav?.hasUpdate ?? false,
                 onTap: () => _openDetail(group?.variants ?? [v]),
               );
             },
           ),
         ),
+        if (!searching && !_loadingLatest && count > 0)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 28),
+              child: Center(
+                child:
+                    _loadingMore
+                        ? const Padding(
+                          padding: EdgeInsets.all(12),
+                          child: SizedBox(
+                            width: 22,
+                            height: 22,
+                            child: CircularProgressIndicator(strokeWidth: 2.2),
+                          ),
+                        )
+                        : _hasMore
+                        ? TextButton.icon(
+                          onPressed: _loadNextPage,
+                          icon: const Icon(Icons.expand_more_rounded, size: 18),
+                          label: const Text('加载更多片单'),
+                        )
+                        : const Padding(
+                          padding: EdgeInsets.all(8),
+                          child: Text(
+                            '— 已经到底啦 —',
+                            style: TextStyle(
+                              color: AppColors.textMuted,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ),
+              ),
+            ),
+          ),
       ],
     );
   }

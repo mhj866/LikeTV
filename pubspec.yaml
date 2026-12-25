@@ -1,7 +1,7 @@
 name: like_tv
 description: LikeTV Flutter — 本地免服务器影视聚合搜索与 IPTV 播放客户端。
 publish_to: none
-version: 1.1.0+2
+version: 2.0.0+3
 
 environment:
   sdk: '>=3.7.0 <4.0.0'

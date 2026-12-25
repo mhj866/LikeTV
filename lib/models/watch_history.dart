@@ -86,6 +86,10 @@ class FavoriteItem {
     required this.posterUrl,
     required this.remarks,
     required this.addedAtMs,
+    this.year = '',
+    this.typeName = '',
+    this.latestRemarks = '',
+    this.hasUpdate = false,
   });
 
   final String key;
@@ -96,6 +100,40 @@ class FavoriteItem {
   final String posterUrl;
   final String remarks;
   final int addedAtMs;
+  final String year;
+  final String typeName;
+  final String latestRemarks;
+  final bool hasUpdate;
+
+  String get displayRemarks =>
+      latestRemarks.isNotEmpty ? latestRemarks : remarks;
+
+  FavoriteItem copyWith({
+    String? sourceId,
+    String? sourceName,
+    String? vodId,
+    String? posterUrl,
+    String? remarks,
+    String? year,
+    String? typeName,
+    String? latestRemarks,
+    bool? hasUpdate,
+  }) {
+    return FavoriteItem(
+      key: key,
+      sourceId: sourceId ?? this.sourceId,
+      sourceName: sourceName ?? this.sourceName,
+      vodId: vodId ?? this.vodId,
+      title: title,
+      posterUrl: posterUrl ?? this.posterUrl,
+      remarks: remarks ?? this.remarks,
+      addedAtMs: addedAtMs,
+      year: year ?? this.year,
+      typeName: typeName ?? this.typeName,
+      latestRemarks: latestRemarks ?? this.latestRemarks,
+      hasUpdate: hasUpdate ?? this.hasUpdate,
+    );
+  }
 
   Map<String, dynamic> toJson() => {
     'key': key,
@@ -106,6 +144,10 @@ class FavoriteItem {
     'posterUrl': posterUrl,
     'remarks': remarks,
     'addedAtMs': addedAtMs,
+    if (year.isNotEmpty) 'year': year,
+    if (typeName.isNotEmpty) 'typeName': typeName,
+    if (latestRemarks.isNotEmpty) 'latestRemarks': latestRemarks,
+    if (hasUpdate) 'hasUpdate': hasUpdate,
   };
 
   factory FavoriteItem.fromJson(Map<String, dynamic> json) {
@@ -118,6 +160,46 @@ class FavoriteItem {
       posterUrl: (json['posterUrl'] ?? '').toString(),
       remarks: (json['remarks'] ?? '').toString(),
       addedAtMs: (json['addedAtMs'] as num?)?.toInt() ?? 0,
+      year: (json['year'] ?? '').toString(),
+      typeName: (json['typeName'] ?? '').toString(),
+      latestRemarks: (json['latestRemarks'] ?? '').toString(),
+      hasUpdate: json['hasUpdate'] == true,
+    );
+  }
+}
+
+class WorkSkipConfig {
+  const WorkSkipConfig({
+    this.introSeconds,
+    this.outroSeconds,
+  });
+
+  final int? introSeconds;
+  final int? outroSeconds;
+
+  bool get isEmpty => introSeconds == null && outroSeconds == null;
+
+  WorkSkipConfig copyWith({
+    int? introSeconds,
+    int? outroSeconds,
+    bool clearIntro = false,
+    bool clearOutro = false,
+  }) {
+    return WorkSkipConfig(
+      introSeconds: clearIntro ? null : (introSeconds ?? this.introSeconds),
+      outroSeconds: clearOutro ? null : (outroSeconds ?? this.outroSeconds),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    if (introSeconds != null) 'introSeconds': introSeconds,
+    if (outroSeconds != null) 'outroSeconds': outroSeconds,
+  };
+
+  factory WorkSkipConfig.fromJson(Map<String, dynamic> json) {
+    return WorkSkipConfig(
+      introSeconds: (json['introSeconds'] as num?)?.toInt(),
+      outroSeconds: (json['outroSeconds'] as num?)?.toInt(),
     );
   }
 }

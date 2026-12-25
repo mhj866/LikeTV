@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../models/video_item.dart';
+import 'm3u8_ad_filter_service.dart';
 
 class QualityOption {
   const QualityOption({
@@ -515,7 +516,7 @@ class StreamProbeService {
     );
   }
 
-  static bool detectSuspectedAds(String rawM3u8) {
+  static bool detectSuspectedAds(String rawM3u8, {Uri? baseUri}) {
     final lines =
         rawM3u8
             .split(RegExp(r'\r?\n'))
@@ -542,19 +543,17 @@ class StreamProbeService {
       }
     }
 
-    for (var i = 0; i < blocks.length; i++) {
-      final block = blocks[i];
-      final segments = block.where((l) => !l.startsWith('#'));
-      if (i > 0 &&
-          i < blocks.length - 1 &&
-          segments.isNotEmpty &&
-          segments.every(
-            (l) => _adKeywordRegex.hasMatch(Uri.tryParse(l)?.path ?? ''),
-          )) {
-        return true;
-      }
-    }
-    return false;
+    final adBlocks = M3u8AdFilterService.detectAdBlockIndices(
+      blocks,
+      baseUri: baseUri ?? Uri.parse('https://probe.local/hls/index.m3u8'),
+      hasEncryptionOrMap: lines.any(
+        (l) =>
+            l.startsWith('#EXT-X-KEY') ||
+            l.startsWith('#EXT-X-MAP') ||
+            l.startsWith('#EXT-X-BYTERANGE'),
+      ),
+    );
+    return adBlocks.isNotEmpty;
   }
 
   static String labelFromHeight(int height, {int bandwidth = 0}) {

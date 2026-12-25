@@ -209,9 +209,16 @@ class LiveSession extends ChangeNotifier {
   }
 
   Future<void> _buffer() async {
-    target = health.started ? mode.resume : mode.start;
+    // 关键修复：不能将 LiveHealth 的断流容忍秒数（7s/12s）直接塞给 mpv 的 cache-pause-wait！
+    // 绝大多数直播 HLS 滑动窗口仅有 3 片 × 2s = 6s，超过窗口长度会导致轻微抖动后永久暂停憋死。
+    final pauseWait = switch (mode) {
+      LiveMode.fast => 1,
+      LiveMode.balanced => 2,
+      LiveMode.smooth => 3,
+    };
+    target = pauseWait;
     await _apply({
-      'cache-pause-wait': '$target',
+      'cache-pause-wait': '$pauseWait',
       'cache-secs': '${mode.ahead}',
       'demuxer-readahead-secs': '${mode.ahead}',
     });
@@ -227,6 +234,11 @@ class LiveSession extends ChangeNotifier {
     if (!automatic) {
       tried.clear();
       low = false;
+      try {
+        if (player.platform case final NativePlayer native) {
+          await native.setProperty('hwdec', 'auto-safe');
+        }
+      } catch (_) {}
     }
     if (route != null) index = route;
     samples[url] = 0;

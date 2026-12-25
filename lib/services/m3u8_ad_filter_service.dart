@@ -77,6 +77,7 @@ class M3u8AdFilterService {
   final Map<String, int> _liveSessionByUrl = {};
   final Map<int, int> _lastRequestedIndexBySession = {};
   final LinkedHashMap<String, _CachedSegment> _segmentCache = LinkedHashMap();
+  final Map<String, Map<String, String>> _headersByHost = {};
   int _cachedBytes = 0;
 
   final Map<String, Future<_CachedSegment?>> _inFlight = {};
@@ -118,11 +119,16 @@ class M3u8AdFilterService {
     String originalUrl, {
     required bool enabled,
     bool prefetchSegments = true,
+    Map<String, String> headers = const {},
   }) async {
     if (!enabled && !prefetchSegments) return originalUrl;
     final lower = originalUrl.toLowerCase();
     if (!lower.contains('.m3u8')) return originalUrl;
     try {
+      final host = Uri.tryParse(originalUrl)?.host ?? '';
+      if (host.isNotEmpty && headers.isNotEmpty) {
+        _headersByHost[host] = Map<String, String>.from(headers);
+      }
       await ensureStarted();
       final encoded = Uri.encodeQueryComponent(originalUrl);
       final adFlag = enabled ? '1' : '0';
@@ -131,6 +137,14 @@ class M3u8AdFilterService {
     } catch (_) {
       return originalUrl;
     }
+  }
+
+  Map<String, String> _requestHeadersFor(Uri uri) {
+    final custom = _headersByHost[uri.host];
+    if (custom == null || custom.isEmpty) {
+      return const {'User-Agent': _defaultUserAgent};
+    }
+    return {'User-Agent': _defaultUserAgent, ...custom};
   }
 
   Future<void> _handleRequest(HttpRequest request) async {
@@ -280,7 +294,7 @@ class M3u8AdFilterService {
           'GET',
           targetUri,
           abortTrigger: abort.future,
-        )..headers['User-Agent'] = _defaultUserAgent;
+        )..headers.addAll(_requestHeadersFor(targetUri));
         final stream = await _client
             .send(request)
             .timeout(const Duration(seconds: 8));
@@ -521,7 +535,7 @@ class M3u8AdFilterService {
     bool headersSent = false;
     try {
       final req = http.Request('GET', Uri.parse(entry.url))
-        ..headers['User-Agent'] = _defaultUserAgent;
+        ..headers.addAll(_requestHeadersFor(Uri.parse(entry.url)));
       final upstream = await _client
           .send(req)
           .timeout(const Duration(seconds: 12));
@@ -589,7 +603,7 @@ class M3u8AdFilterService {
     for (var attempt = 0; attempt < maxAttempts; attempt++) {
       try {
         final resp = await _client
-            .get(uri, headers: const {'User-Agent': _defaultUserAgent})
+            .get(uri, headers: _requestHeadersFor(uri))
             .timeout(const Duration(seconds: 20));
         if (resp.statusCode >= 200 && resp.statusCode < 300) {
           final ct = resp.headers['content-type'] ?? 'video/mp2t';
@@ -695,34 +709,23 @@ class M3u8AdFilterService {
     }
 
     final output = <String>[...header];
-    final adKeywordRegex = RegExp(
-      r'(^|[/_-])(ad|ads|advert|guanggao|promo)([/_.-]|$)',
-      caseSensitive: false,
+    final structuralAdBlocks = detectAdBlockIndices(
+      blocks,
+      baseUri: baseUri,
+      hasEncryptionOrMap: lines.any(
+        (l) =>
+            l.startsWith('#EXT-X-KEY') ||
+            l.startsWith('#EXT-X-MAP') ||
+            l.startsWith('#EXT-X-BYTERANGE'),
+      ),
     );
 
     var segmentIndex = 0;
 
     for (var i = 0; i < blocks.length; i++) {
       final block = blocks[i];
-      if (filterAds) {
-        // Never remove a whole programme or infer ads from duration alone.
-        final segments = block.where((l) => !l.startsWith('#')).toList();
-        final explicitAd =
-            segments.isNotEmpty &&
-            segments.every(
-              (l) => adKeywordRegex.hasMatch(Uri.tryParse(l)?.path ?? ''),
-            );
-        if (i > 0 &&
-            i < blocks.length - 1 &&
-            explicitAd &&
-            !lines.any(
-              (l) =>
-                  l.startsWith('#EXT-X-KEY') ||
-                  l.startsWith('#EXT-X-MAP') ||
-                  l.startsWith('#EXT-X-BYTERANGE'),
-            )) {
-          continue;
-        }
+      if (filterAds && structuralAdBlocks.contains(i)) {
+        continue;
       }
 
       if (i > 0 && output.isNotEmpty && output.last != '#EXT-X-DISCONTINUITY') {
@@ -747,6 +750,114 @@ class M3u8AdFilterService {
       output.add('#EXT-X-ENDLIST');
     }
     return output.join('\n');
+  }
+
+  static final RegExp _adKeywordRegex = RegExp(
+    r'(^|[/_-])(ad|ads|advert|guanggao|promo|adjump|commercial)([/_.-]|$)',
+    caseSensitive: false,
+  );
+
+  /// 第二代 HLS 结构特征去广告识别引擎：
+  /// 1. 显式广告路径识别（兼容所有长度列表）；
+  /// 2. 针对长正片（>=18 个分片且总时长 >=90s）：识别被 #EXT-X-DISCONTINUITY 隔离的短时异构插播块
+  ///    （总时长 <=45s 且分片数 <=12，同时 CDN 目录前缀或文件名哈希长度与正片主基线显著偏离）。
+  static Set<int> detectAdBlockIndices(
+    List<List<String>> blocks, {
+    required Uri baseUri,
+    required bool hasEncryptionOrMap,
+  }) {
+    if (blocks.length < 3 || hasEncryptionOrMap) return const {};
+
+    final blockSegments = <List<Uri>>[];
+    final blockDurations = <double>[];
+    final dirCounts = <String, int>{};
+    final nameLengths = <int>[];
+    var totalSegments = 0;
+    var totalDuration = 0.0;
+
+    for (final block in blocks) {
+      final uris = <Uri>[];
+      var dur = 0.0;
+      for (final raw in block) {
+        if (raw.startsWith('#EXTINF:')) {
+          final val = double.tryParse(
+            raw.substring('#EXTINF:'.length).split(',').first.trim(),
+          );
+          if (val != null && val > 0) dur += val;
+        } else if (!raw.startsWith('#')) {
+          final u = baseUri.resolve(raw);
+          uris.add(u);
+          final dir = _parentDirKey(u);
+          dirCounts[dir] = (dirCounts[dir] ?? 0) + 1;
+          final segName = u.pathSegments.isNotEmpty ? u.pathSegments.last : '';
+          if (segName.isNotEmpty) nameLengths.add(segName.length);
+        }
+      }
+      blockSegments.add(uris);
+      blockDurations.add(dur);
+      totalSegments += uris.length;
+      totalDuration += dur;
+    }
+
+    String? majorityDir;
+    var majorityDirCount = 0;
+    for (final e in dirCounts.entries) {
+      if (e.value > majorityDirCount) {
+        majorityDirCount = e.value;
+        majorityDir = e.key;
+      }
+    }
+    final hasStrongDirBaseline =
+        totalSegments >= 18 &&
+        majorityDir != null &&
+        majorityDirCount >= (totalSegments * 0.65);
+
+    int? medianNameLen;
+    if (nameLengths.length >= 18) {
+      final sorted = [...nameLengths]..sort();
+      medianNameLen = sorted[sorted.length ~/ 2];
+    }
+
+    final detected = <int>{};
+    for (var i = 1; i < blocks.length - 1; i++) {
+      final segs = blockSegments[i];
+      if (segs.isEmpty) continue;
+
+      final explicitAd = segs.every((u) => _adKeywordRegex.hasMatch(u.path));
+      if (explicitAd) {
+        detected.add(i);
+        continue;
+      }
+
+      // 结构异构插播广告判定：仅在正片规模充足时启用，杜绝误伤短片或同源章节
+      final blockDur = blockDurations[i];
+      if (totalSegments >= 18 &&
+          totalDuration >= 90.0 &&
+          segs.length <= 12 &&
+          blockDur > 0 &&
+          blockDur <= 45.0) {
+        final dirDiverged =
+            hasStrongDirBaseline &&
+            segs.every((u) => _parentDirKey(u) != majorityDir);
+        final namePatternDiverged =
+            medianNameLen != null &&
+            segs.every((u) {
+              final name = u.pathSegments.isNotEmpty ? u.pathSegments.last : '';
+              return (name.length - medianNameLen!).abs() >= 8;
+            });
+        if (dirDiverged || namePatternDiverged) {
+          detected.add(i);
+        }
+      }
+    }
+    return detected;
+  }
+
+  static String _parentDirKey(Uri u) {
+    final segs = u.pathSegments;
+    final dirPath =
+        segs.length <= 1 ? '/' : '/${segs.sublist(0, segs.length - 1).join("/")}';
+    return '${u.host}:$dirPath';
   }
 
   static String _rewriteUriAttribute(String tagLine, Uri baseUri) {

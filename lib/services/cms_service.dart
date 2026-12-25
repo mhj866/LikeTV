@@ -109,7 +109,7 @@ class CmsService {
     int page = 1,
   }) async {
     if (DemoCatalog.isDemoSource(source)) {
-      return DemoCatalog.itemsFor(source);
+      return page == 1 ? DemoCatalog.itemsFor(source) : const [];
     }
     final uri = _buildUri(source.apiUrl, {
       'ac': 'videolist',
@@ -117,6 +117,144 @@ class CmsService {
     });
     final data = await _getJson(uri, _headersFor(source));
     return _parseVideoList(data, source);
+  }
+
+  /// 统一将各资源站五花八门的分类名映射为标准五大频道：电影 / 剧集 / 动漫 / 综艺 / 其他
+  static String classifyCategory(String rawTypeName) {
+    final t = rawTypeName.trim();
+    if (t.isEmpty) return '其他';
+    if (RegExp('动漫|动画|番剧|二次元').hasMatch(t)) return '动漫';
+    if (RegExp('综艺|真人秀|脱口秀|晚会|选秀').hasMatch(t)) return '综艺';
+    if (RegExp('剧|连续|短剧|泰剧|韩剧|日剧|美剧|港剧|台剧|海外剧|国产|内地').hasMatch(t) &&
+        !t.contains('剧情片') &&
+        !t.contains('喜剧片')) {
+      return '剧集';
+    }
+    if (RegExp('电影|片|院线|影院').hasMatch(t)) return '电影';
+    return '其他';
+  }
+
+  static bool matchesCategory(VideoItem item, String category) {
+    if (category.isEmpty || category == '全部') return true;
+    return classifyCategory(item.typeName) == category;
+  }
+
+  final Map<String, Map<String, List<String>>> _categoryIdsCache = {};
+
+  Future<Map<String, List<String>>> _loadSourceCategoryIds(
+    VideoSource source,
+  ) async {
+    final cached = _categoryIdsCache[source.apiUrl];
+    if (cached != null) return cached;
+    if (DemoCatalog.isDemoSource(source)) return const {};
+    try {
+      final uri = _buildUri(source.apiUrl, {'ac': 'list', 'pg': '1'});
+      final data = await _getJson(uri, _headersFor(source));
+      final rawClasses = data['class'];
+      final mapping = <String, List<String>>{};
+      if (rawClasses is List) {
+        final parentIds = <String>{};
+        for (final c in rawClasses) {
+          if (c is! Map) continue;
+          final pid = (c['type_pid'] ?? '').toString().trim();
+          if (pid.isNotEmpty && pid != '0') {
+            parentIds.add(pid);
+          }
+        }
+        for (final c in rawClasses) {
+          if (c is! Map) continue;
+          final id = (c['type_id'] ?? '').toString().trim();
+          final name = (c['type_name'] ?? '').toString().trim();
+          if (id.isEmpty || name.isEmpty) continue;
+          if (RegExp('伦理|福利|写真|激情|成人|三级').hasMatch(name)) continue;
+          final bucket = classifyCategory(name);
+          if (bucket == '其他') continue;
+          // 优先使用叶子分类或独立顶级分类，避免部分 CMS 查父分类返回空列表
+          final pid = (c['type_pid'] ?? '0').toString().trim();
+          final list = mapping.putIfAbsent(bucket, () => <String>[]);
+          if (pid == '0' && !parentIds.contains(id)) {
+            list.insert(0, id);
+          } else if (pid != '0') {
+            list.add(id);
+          }
+        }
+      }
+      _categoryIdsCache[source.apiUrl] = mapping;
+      return mapping;
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  /// 支持按大类（全部 / 电影 / 剧集 / 动漫 / 综艺）分页拉取片单。
+  /// 当 category == '全部' 时直接委托给 [fetchLatest]，保持测试桩完全兼容。
+  Future<List<VideoItem>> fetchCatalogPage(
+    VideoSource source, {
+    int page = 1,
+    String category = '全部',
+  }) async {
+    if (category.isEmpty || category == '全部') {
+      return fetchLatest(source, page: page);
+    }
+    final typeMap = await _loadSourceCategoryIds(source);
+    final typeIds = typeMap[category];
+    if (typeIds != null && typeIds.isNotEmpty) {
+      // 并发抽取该大类下前 2 个核心子分类合并，兼顾丰富度与速度
+      final picked = typeIds.take(2).toList();
+      final lists = await Future.wait(
+        picked.map((tid) async {
+          try {
+            final uri = _buildUri(source.apiUrl, {
+              'ac': 'videolist',
+              't': tid,
+              'pg': page.toString(),
+            });
+            final data = await _getJson(uri, _headersFor(source));
+            return _parseVideoList(data, source);
+          } catch (_) {
+            return const <VideoItem>[];
+          }
+        }),
+      );
+      final merged = <VideoItem>[];
+      final seen = <String>{};
+      for (final l in lists) {
+        for (final item in l) {
+          if (seen.add(item.uniqueKey)) merged.add(item);
+        }
+      }
+      if (merged.isNotEmpty) return merged;
+    }
+
+    // 回退策略：直接从最近更新流中按分类过滤（兼容测试桩与未返回 class 的源）
+    final raw = await fetchLatest(source, page: page);
+    return raw.where((item) => matchesCategory(item, category)).toList();
+  }
+
+  /// 多源共振热映流：并发拉取前 [maxSources] 个启用源的最新片单，按跨源出现频次聚合排序
+  Future<List<AggregatedVideo>> fetchTrendingAcrossSources(
+    List<VideoSource> sources, {
+    int page = 1,
+    String category = '全部',
+    int maxSources = 4,
+  }) async {
+    final active = sources.where((s) => s.isEnabled).take(maxSources).toList();
+    if (active.isEmpty) return const [];
+    final batches = await Future.wait(
+      active.map((s) async {
+        try {
+          return await fetchCatalogPage(
+            s,
+            page: page,
+            category: category,
+          ).timeout(const Duration(seconds: 8));
+        } catch (_) {
+          return const <VideoItem>[];
+        }
+      }),
+    );
+    final items = batches.expand((e) => e).where((v) => matchesCategory(v, category)).toList();
+    return aggregateByTitle(items);
   }
 
   Future<List<VideoItem>> searchSingleSource(

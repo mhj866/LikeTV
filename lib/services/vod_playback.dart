@@ -70,11 +70,20 @@ class VodHealth {
     required bool paused,
     required bool failed,
     required bool starving,
+    bool activelyDownloading = false,
+    bool seeking = false,
   }) {
     if (stopped) return false;
-    if (paused) {
+    if (paused || seeking) {
       last = position;
-      stable = stuck = slow = 0;
+      if (paused) stable = stuck = slow = 0;
+      if (seeking) stuck = 0;
+      return false;
+    }
+    // 若底层仍在以有效速率拉流填充缓冲区（例如刚拖动进度条到大切片），给予更宽容的等待，绝不误杀重开
+    if (!failed && activelyDownloading) {
+      last = position;
+      if (stuck > 0) stuck--;
       return false;
     }
     slow = starving ? slow + 1 : 0;
